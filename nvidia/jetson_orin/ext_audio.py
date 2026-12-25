@@ -9,7 +9,7 @@ and simultaneous full-duplex use of a single combo mic+speaker device.
 from __future__ import annotations
 
 from array import array
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 import logging
 import queue
@@ -31,6 +31,7 @@ MIC_FRAME_BYTES = 1024  # 512 mono samples @ 16 kHz, S16_LE = 32 ms
 MIC_FRAME_NS = 32_000_000
 FIRST_FRAME_TIMEOUT_S = 3.0
 LIST_CACHE_TTL_S = 3.0
+SPEAKER_REATTACH_POLL_S = 1.0
 # Stream end-of-utterance sentinel bytes emitted by upstream Agent Core / TTS cards
 # (matches ubtrobot/cruzr_y1); never played as PCM samples.
 EOF_MARKERS = frozenset({b"__EOF__", b"EOF"})
@@ -168,6 +169,18 @@ def _read_pcm_frames(audio_stream, events_stream, source_id: int, cancel: thread
                 pcm_buf.clear()
         if time.monotonic() - last_frame_at >= FIRST_FRAME_TIMEOUT_S:
             raise RuntimeError("超过 3 秒未收到完整 PCM 音频帧")
+
+
+def _sink_was_removed(events_stream, sink_id: int, buffered: bytearray) -> bool:
+    """Drain pending ``pactl subscribe`` output without blocking; True if ``sink_id`` was removed."""
+    while select.select([events_stream], [], [], 0)[0]:
+        chunk = events_stream.read(4096)
+        if not chunk:
+            raise RuntimeError("PulseAudio 设备事件监听断开")
+        buffered.extend(chunk)
+    *lines, rest = bytes(buffered).split(b"\n")
+    buffered[:] = rest
+    return f"Event 'remove' on sink #{sink_id}".encode() in lines
 
 
 @contextmanager
@@ -584,6 +597,7 @@ class ExtSpeakerPlugin:
         *,
         subscriber_factory: Callable[[Any, str, str, Callable[[Any], None]], tuple[Any, Any]] | None = None,
         player_factory: Callable[[PulseEndpoint, _SpeakerSession], Any] | None = None,
+        events_factory: Callable[[], Any] | None = None,
     ) -> None:
         self._config = config or {}
         self._namespace = namespace
@@ -591,6 +605,7 @@ class ExtSpeakerPlugin:
         self._coordinator = coordinator
         self._subscriber_factory = subscriber_factory
         self._player_factory = player_factory
+        self._events_factory = events_factory or (self._sink_events if player_factory is None else nullcontext)
         self._lock = threading.RLock()
         self._options: list[dict[str, str]] = []
         self._devices: list[dict[str, Any]] = []
@@ -755,6 +770,10 @@ class ExtSpeakerPlugin:
             raise RuntimeError(f"paplay 启动后立即退出 (code={proc.returncode}, device={endpoint.pulse_name})")
         return proc
 
+    def _sink_events(self):
+        pulse = self._coordinator.pulse
+        return _spawn_pipe(["pactl", "subscribe"], env=pulse.subprocess_env(), user_kwargs=pulse.subprocess_user_kwargs())
+
     @staticmethod
     def _close_process(proc: Any) -> None:
         if proc is None:
@@ -784,6 +803,8 @@ class ExtSpeakerPlugin:
         loop cleanly tears down the old pipe and spawns a new ``paplay``.
         """
         with sess.rebind_lock:
+            if sess.process is not None and (sess.endpoint.pulse_id, sess.endpoint.pulse_name) == (new_sink.pulse_id, new_sink.pulse_name):
+                return  # The playback loop already reattached to this sink on its own.
             sess.pending_rebind_sink = new_sink
             old_proc = sess.process
         if old_proc is not None:
@@ -794,6 +815,44 @@ class ExtSpeakerPlugin:
                 pass
 
     def _playback_loop(self, sess: _SpeakerSession) -> None:
+        """Play until stopped, reattaching whenever the selected speaker goes away and returns.
+
+        When a speaker disconnects, PulseAudio moves the stream to another output (e.g. the
+        onboard card) and never moves it back, while ``paplay`` keeps running. So a removed
+        sink ends playback, is reported as ``error``, and is retried here.
+        """
+        while not sess.cancel.is_set():
+            retry_in = SPEAKER_REATTACH_POLL_S
+            try:
+                with self._events_factory() as events:
+                    if sess.process is None:
+                        self._reattach_sink(sess)
+                    # A profile switch replaces the sink within moments, so look again soon.
+                    retry_in = 0.1
+                    self._play_until_lost(sess, events)
+            except Exception as exc:
+                if not sess.cancel.is_set() and not sess.error:
+                    sess.error = f"{exc}；设备恢复后自动继续播放"
+                    log.warning("[ext_speaker:%s] playback interrupted: %s", sess.instance_id, exc)
+            sess.cancel.wait(retry_in)
+
+    def _reattach_sink(self, sess: _SpeakerSession) -> None:
+        """Reopen playback on the selected speaker; raises while it is still absent."""
+        endpoint = self._coordinator.reattach_speaker(sess.device_id)
+        proc = self._player_factory(endpoint, sess) if self._player_factory is not None else self._spawn_paplay(endpoint)
+        with sess.rebind_lock:
+            sess.endpoint = endpoint
+            sess.process = proc
+            sess.pending_rebind_sink = None
+        # Speech queued before the disconnect is stale by now.
+        while not sess.pcm_queue.empty():
+            sess.pcm_queue.get_nowait()
+        log.info("[ext_speaker:%s] playback resumed -> %s", sess.instance_id, endpoint.pulse_name)
+
+    def _play_until_lost(self, sess: _SpeakerSession, events: Any) -> None:
+        """Write queued PCM to ``paplay``; returns on stop, raises once the sink or player is gone."""
+        event_buf = bytearray()
+        sess.error = ""
         try:
             deadline = time.monotonic()
             while not sess.cancel.is_set():
@@ -820,6 +879,9 @@ class ExtSpeakerPlugin:
                     )
                     with sess.rebind_lock:
                         sess.process = new_proc
+
+                if events is not None and _sink_was_removed(events, sess.endpoint.pulse_id, event_buf):
+                    raise RuntimeError("扬声器已断开")
 
                 try:
                     raw = sess.pcm_queue.get(timeout=0.1)
@@ -865,10 +927,6 @@ class ExtSpeakerPlugin:
                         continue
                     if not sess.cancel.is_set():
                         raise RuntimeError(f"扬声器音频写入失败: {exc}") from exc
-        except Exception as exc:
-            if not sess.cancel.is_set() and not sess.error:
-                sess.error = str(exc)
-                log.warning("[ext_speaker:%s] playback failed: %s", sess.instance_id, exc)
         finally:
             with sess.rebind_lock:
                 proc = sess.process

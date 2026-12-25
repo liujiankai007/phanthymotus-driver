@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import io
+import os
 import struct
 import threading
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from nvidia.jetson_orin.ext_audio import (
     ExtMicPlugin,
     ExtSpeakerPlugin,
     PCM_FORMAT,
+    _sink_was_removed,
     scale_pcm_s16le,
     validate_volume,
 )
@@ -400,6 +402,91 @@ class ExtAudioCardsTests(unittest.TestCase):
             self.assertEqual(spk.dispatch("info", {"instance_id": "s1"})["state"], "running")
         finally:
             spk.stop()
+
+    def test_speaker_disconnect_stops_playback_and_resumes_when_device_returns(self):
+        h = _Harness()
+        h.paired = h.connected = True
+        subscribers = {}
+        spawned = []
+        event_writers = []
+
+        def _fake_sub(ros2, iid, topic, cb):
+            subscribers[iid] = cb
+            return SimpleNamespace(close=lambda: None), None
+
+        def _player_factory(endpoint, sess):
+            spawned.append(_FakePipeProcess(endpoint.pulse_name))
+            return spawned[-1]
+
+        @contextmanager
+        def _events():
+            reader, writer = os.pipe()
+            event_writers.append(writer)
+            try:
+                with open(reader, "rb", buffering=0) as stream:
+                    yield stream
+            finally:
+                os.close(writer)
+
+        def _wait_for(predicate):
+            deadline = time.monotonic() + 4.0
+            while not predicate() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(predicate())
+
+        def _info():
+            return spk.dispatch("info", {"instance_id": "s1"})
+
+        def _say(sample: bytes):
+            subscribers["s1"](SimpleNamespace(format=PCM_FORMAT, data=sample * 16))
+
+        spk = ExtSpeakerPlugin(
+            {}, "jetson_orin", None, h.coordinator,
+            subscriber_factory=_fake_sub, player_factory=_player_factory, events_factory=_events,
+        )
+        spk.dispatch("start", {"instance_id": "s1", "device_index": f"bt:{h.bt_mac}", "input_topic": "/tts"})
+        try:
+            _say(b"\x01\x00")
+            _wait_for(lambda: len(spawned[0].written) == 32)
+
+            # Speaker switched off: paplay itself would keep running on another output.
+            h.connected = False
+            os.write(event_writers[0], b"Event 'remove' on sink #12\n")
+            _wait_for(lambda: _info()["state"] == "error")
+            _wait_for(lambda: spawned[0].poll() is not None)
+            self.assertIn("扬声器已断开", _info()["error"])
+            _say(b"\x02\x00")
+
+            # Speaker back: playback resumes by itself, without the speech missed meanwhile.
+            h.connected = True
+            _wait_for(lambda: _info()["state"] == "running")
+            self.assertNotIn("error", _info())
+            _say(b"\x03\x00")
+            _wait_for(lambda: len(spawned[-1].written) > 0)
+            self.assertEqual(bytes(spawned[-1].written), b"\x03\x00" * 16)
+            self.assertEqual(h.pair_calls, [])
+
+            # Stopping while disconnected still releases the Bluetooth lease.
+            h.connected = False
+            os.write(event_writers[-1], b"Event 'remove' on sink #12\n")
+            _wait_for(lambda: _info()["state"] == "error")
+            self.assertEqual(spk.dispatch("stop", {"instance_id": "s1"})["state"], "idle")
+            self.assertFalse(h.coordinator.has_active_bluetooth_streams())
+        finally:
+            spk.stop()
+
+    def test_sink_removal_event_matches_only_the_selected_sink(self):
+        reader, writer = os.pipe()
+        buffered = bytearray()
+        with open(reader, "rb", buffering=0) as stream:
+            self.assertFalse(_sink_was_removed(stream, 12, buffered))
+            os.write(writer, b"Event 'remove' on sink-input #12\nEvent 'change' on sink #12\nEvent 'remove' on sink #120\nEvent 'remove' on si")
+            self.assertFalse(_sink_was_removed(stream, 12, buffered))
+            os.write(writer, b"nk #12\n")
+            self.assertTrue(_sink_was_removed(stream, 12, buffered))
+            os.close(writer)
+            with self.assertRaises(RuntimeError):
+                _sink_was_removed(stream, 12, buffered)
 
     def test_multi_speaker_set_volume_requires_instance_id(self):
         h = _Harness()

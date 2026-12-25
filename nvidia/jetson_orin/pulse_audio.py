@@ -833,6 +833,46 @@ class AudioCoordinator:
                 raise RuntimeError(f"蓝牙设备 {mac} 未暴露 PulseAudio {label}，该设备可能不支持此音频模式")
             time.sleep(0.2)
 
+    def reattach_speaker(self, device_id: str) -> PulseEndpoint:
+        """Resolve a disconnected speaker again for an instance that still holds its lease.
+
+        Raises while the device is absent. Never pairs or pages it: callers poll this, and
+        a returning speaker reconnects to the host by itself.
+        """
+        transport, target = parse_device_id(device_id)
+        if transport != "bluetooth":
+            return self._resolve_usb_endpoint("sink", target)
+        with self._card_lock(target):
+            card = self._find_bt_card(target)
+            if card is None:
+                raise RuntimeError(f"蓝牙扬声器 {target} 未连接")
+            with self._lock:
+                need_mic = bool(self._bt_mic_leases.get(target))
+            self._apply_bt_profile(card, target, need_mic=need_mic)
+            return self._wait_bt_endpoint("sink", target)
+
+    def _apply_bt_profile(self, card: PulseCard, mac: str, *, need_mic: bool) -> bool:
+        """Switch ``card`` to the best profile for its current users; True if it changed."""
+        desired_profile = select_bluetooth_profile(card, need_mic=need_mic)
+        if not desired_profile:
+            if need_mic:
+                raise RuntimeError(
+                    f"蓝牙设备 {mac} 没有可用的通话/麦克风 Profile（HFP/HSP），无法作为麦克风使用"
+                )
+            raise RuntimeError(f"蓝牙设备 {mac} 没有可用的播放 Profile，无法作为扬声器使用")
+
+        profile_changed = card.active_profile != desired_profile
+        if profile_changed:
+            log.info(
+                "[audio] switching Bluetooth card %s profile %s -> %s (need_mic=%s)",
+                card.name,
+                card.active_profile,
+                desired_profile,
+                need_mic,
+            )
+            self.pulse.set_card_profile(card.name, desired_profile)
+        return profile_changed
+
     def _acquire_bluetooth(
         self,
         role: str,
@@ -859,26 +899,7 @@ class AudioCoordinator:
                 need_mic = (role == "mic") or bool(self._bt_mic_leases.get(mac))
                 if mac not in self._bt_prev_profile and card.active_profile:
                     self._bt_prev_profile[mac] = card.active_profile
-
-            desired_profile = select_bluetooth_profile(card, need_mic=need_mic)
-            if not desired_profile:
-                if need_mic:
-                    raise RuntimeError(
-                        f"蓝牙设备 {mac} 没有可用的通话/麦克风 Profile（HFP/HSP），无法作为麦克风使用"
-                    )
-                raise RuntimeError(f"蓝牙设备 {mac} 没有可用的播放 Profile，无法作为扬声器使用")
-
-            profile_changed = card.active_profile != desired_profile
-            if profile_changed:
-                log.info(
-                    "[audio] switching Bluetooth card %s profile %s -> %s (need_mic=%s)",
-                    card.name,
-                    card.active_profile,
-                    desired_profile,
-                    need_mic,
-                )
-                self.pulse.set_card_profile(card.name, desired_profile)
-
+            profile_changed = self._apply_bt_profile(card, mac, need_mic=need_mic)
             endpoint = self._wait_bt_endpoint("source" if role == "mic" else "sink", mac)
 
             speaker_cbs: list[Callable[[PulseEndpoint], None]] = []
