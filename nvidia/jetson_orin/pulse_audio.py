@@ -403,6 +403,15 @@ class PulseAudioBackend:
             self.pactl("list", "sinks"), "sink", include_internal=self.include_internal
         )
 
+    def monitor_source(self, sink_name: str) -> tuple[str, int]:
+        """Return ``(name, index)`` of the source that records what ``sink_name`` plays."""
+        name = f"{sink_name}.monitor"
+        for line in self.pactl("list", "short", "sources").splitlines():
+            fields = line.split("\t")
+            if len(fields) > 1 and fields[1] == name:
+                return name, int(fields[0])
+        raise RuntimeError(f"扬声器监听源不可用 ({name})")
+
     def list_cards(self) -> list[PulseCard]:
         return parse_pulse_cards(self.pactl("list", "cards"))
 

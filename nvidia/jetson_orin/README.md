@@ -21,6 +21,12 @@
 
 PulseAudio 在音箱断开时会把声音转到其他输出（如板载声卡），音箱回来后也不会转回。`ext_speaker` 监听设备移除事件：所选音箱断开后立即停止播放并报 `state: error`，断开期间的音频直接丢弃；音箱重新连上后自动继续播放，无需重新启动卡片。驱动不会主动呼叫已断开的蓝牙音箱，由音箱开机后自行回连。
 
+### 回声消除参考（全双工）
+
+`ext_speaker` 运行时把扬声器**实际播放**的声音发布到 `/{namespace}/ext_speaker/{实例}/playback`（`audio/pcm-16k`，具体 topic 由 `info` 的 `topic_out` 返回），时间戳规则与 `ext_mic` 相同。感知侧回声消除卡应以它为参考：在 perception 的 `config.yaml` 中设置 `echo_cancellation.robot_voice_topic` 为该 topic，画布接线 `ext_mic → echo_cancellation → asr`。不建议用 TTS 的输出作参考：每句话从收到到出声的延迟略有不同，而滤波器要求参考与回声的相对时间固定，差几毫秒就要重新收敛。
+
+采集失败只记录在 `info` 的 `playback_error` 中并自动重试，不影响播放。
+
 ### 一体设备全双工支持（同时作为麦克风 + 扬声器）
 
 - **USB 一体设备（会议全向麦、USB 耳麦等）**：PulseAudio 天然拆分为独立的 source 与 sink，`ext_mic` 与 `ext_speaker` 分别选择对应端点即可全双工并发运行。
