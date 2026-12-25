@@ -11,6 +11,7 @@ from __future__ import annotations
 from array import array
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
+from functools import partial
 import logging
 import queue
 import re
@@ -158,11 +159,11 @@ def _read_pcm_frames(audio_stream, events_stream, source_id: int, cancel: thread
                 raise RuntimeError("PulseAudio 设备事件监听断开")
             *lines, event_buf = (event_buf + chunk).split(b"\n")
             if remove_marker in lines:
-                raise RuntimeError("麦克风设备已断开或音频模式已变更")
+                raise RuntimeError("音频设备已断开或音频模式已变更")
         if audio_stream in ready:
             data = audio_stream.read(MIC_FRAME_BYTES - len(pcm_buf))
             if not data:
-                raise RuntimeError("parec 已退出或麦克风已断开")
+                raise RuntimeError("parec 已退出或音频设备已断开")
             pcm_buf.extend(data)
             if len(pcm_buf) == MIC_FRAME_BYTES:
                 last_frame_at = time.monotonic()
@@ -193,13 +194,33 @@ def _sink_was_removed(events_stream, sink_id: int, buffered: bytearray) -> bool:
 
 
 @contextmanager
-def _ros_mic_publisher(ros2: Any, suffix: str, topic: str):
+def _capture_frames(pulse: Any, source_name: str, source_id: int, cancel: threading.Event):
+    """Record a PulseAudio source; yields the iterator of its 32 ms PCM frames."""
+    env = pulse.subprocess_env()
+    user_kwargs = pulse.subprocess_user_kwargs()
+    parec_cmd = [
+        "parec",
+        "--raw",
+        "--format=s16le",
+        "--rate=16000",
+        "--channels=1",
+        "--latency-msec=32",
+        f"--device={source_name}",
+    ]
+    with ExitStack() as stack:
+        audio_stream = stack.enter_context(_spawn_pipe(parec_cmd, env=env, user_kwargs=user_kwargs))
+        events_stream = stack.enter_context(_spawn_pipe(["pactl", "subscribe"], env=env, user_kwargs=user_kwargs))
+        yield _read_pcm_frames(audio_stream, events_stream, source_id, cancel)
+
+
+@contextmanager
+def _ros_pcm_publisher(ros2: Any, suffix: str, topic: str, *, card: str = "ext_mic"):
     """Create a standalone ROS2 AudioChunk publisher on the Core DDS domain."""
     from audio_msgs.msg import AudioChunk
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
-    node_name = re.sub(r"[^a-zA-Z0-9_]", "_", f"jetson_ext_mic_{suffix}")[:64]
+    node_name = re.sub(r"[^a-zA-Z0-9_]", "_", f"jetson_{card}_{suffix}")[:64]
     node = Node(node_name, context=_ros_core_context(ros2))
     try:
         qos = QoSProfile(
@@ -258,7 +279,7 @@ class ExtMicPlugin:
         self._namespace = namespace
         self._ros = ros2
         self._coordinator = coordinator
-        self._publisher_factory = publisher_factory or _ros_mic_publisher
+        self._publisher_factory = publisher_factory or _ros_pcm_publisher
         self._capture_runner = capture_runner
         self._lock = threading.RLock()
         self._options: list[dict[str, str]] = []
@@ -430,22 +451,10 @@ class ExtMicPlugin:
 
                     self._capture_runner(cap, emit)
                 else:
-                    env = self._coordinator.pulse.subprocess_env()
-                    user_kwargs = self._coordinator.pulse.subprocess_user_kwargs()
-                    parec_cmd = [
-                        "parec",
-                        "--raw",
-                        "--format=s16le",
-                        "--rate=16000",
-                        "--channels=1",
-                        "--latency-msec=32",
-                        f"--device={endpoint.pulse_name}",
-                    ]
-                    events_cmd = ["pactl", "subscribe"]
-                    with ExitStack() as stack:
-                        audio_stream = stack.enter_context(_spawn_pipe(parec_cmd, env=env, user_kwargs=user_kwargs))
-                        events_stream = stack.enter_context(_spawn_pipe(events_cmd, env=env, user_kwargs=user_kwargs))
-                        for frame in _read_pcm_frames(audio_stream, events_stream, endpoint.pulse_id, cap.cancel):
+                    with _capture_frames(
+                        self._coordinator.pulse, endpoint.pulse_name, endpoint.pulse_id, cap.cancel
+                    ) as frames:
+                        for frame in frames:
                             if cap.cancel.is_set():
                                 break
                             publish(frame)
@@ -609,6 +618,9 @@ class _SpeakerSession:
     error: str = ""
     acquired: bool = False
     started: bool = False
+    playback_thread: threading.Thread | None = None
+    playback_chunks: int = 0
+    playback_error: str = ""
 
 
 class ExtSpeakerPlugin:
@@ -627,6 +639,8 @@ class ExtSpeakerPlugin:
         subscriber_factory: Callable[[Any, str, str, Callable[[Any], None]], tuple[Any, Any]] | None = None,
         player_factory: Callable[[PulseEndpoint, _SpeakerSession], Any] | None = None,
         events_factory: Callable[[], Any] | None = None,
+        publisher_factory: Callable[[Any, str, str], Any] | None = None,
+        playback_capture: Callable[[PulseEndpoint, threading.Event], Any] | None = None,
     ) -> None:
         self._config = config or {}
         self._namespace = namespace
@@ -635,6 +649,8 @@ class ExtSpeakerPlugin:
         self._subscriber_factory = subscriber_factory
         self._player_factory = player_factory
         self._events_factory = events_factory or (self._sink_events if player_factory is None else nullcontext)
+        self._publisher_factory = publisher_factory or partial(_ros_pcm_publisher, card=self.PREFIX)
+        self._playback_capture = playback_capture or (self._capture_playback if player_factory is None else None)
         self._lock = threading.RLock()
         self._options: list[dict[str, str]] = []
         self._devices: list[dict[str, Any]] = []
@@ -740,8 +756,13 @@ class ExtSpeakerPlugin:
                 },
             },
             "topic_in": [{"format": PCM_FORMAT, "desc": "输入 16kHz 单声道 PCM 音频流"}],
-            "topic_out": [],
+            "topic_out": [{"format": PCM_FORMAT, "desc": "扬声器实际播放的声音（回声消除参考）；具体实例 topic 由 info 返回"}],
         }
+
+    def _playback_topic(self, instance_id: str) -> str:
+        if not instance_id:
+            return ""
+        return f"/{self._namespace}/{self.PREFIX}/{instance_id.replace('-', '_')}/playback"
 
     def _status(self, instance_id: str) -> dict[str, Any]:
         with self._lock:
@@ -764,10 +785,15 @@ class ExtSpeakerPlugin:
             "volume": volume,
             "volume_scope": "stream",
             "topic_in": [{"format": PCM_FORMAT, "desc": "输入 16kHz 单声道 PCM 音频流"}],
-            "topic_out": [],
+            "topic_out": [
+                {"topic": self._playback_topic(instance_id), "format": PCM_FORMAT, "desc": "扬声器实际播放的声音（回声消除参考）"}
+            ],
             "available_devices": devices,
         }
         if sess is not None:
+            result["playback_chunks"] = sess.playback_chunks
+            if sess.playback_error:
+                result["playback_error"] = sess.playback_error
             result["input_topic"] = sess.input_topic
             result["frames"] = sess.frames
             result["dropped"] = sess.dropped
@@ -886,6 +912,14 @@ class ExtSpeakerPlugin:
             sess.ros_sub = sub
             sess.started = True
             sess.ready.set()
+            if self._playback_capture is not None:
+                sess.playback_thread = threading.Thread(
+                    target=self._publish_playback,
+                    args=(sess,),
+                    name=f"ext-speaker-playback-{sess.instance_id}",
+                    daemon=True,
+                )
+                sess.playback_thread.start()
 
             while not sess.cancel.is_set():
                 retry_in = SPEAKER_REATTACH_POLL_S
@@ -1012,6 +1046,44 @@ class ExtSpeakerPlugin:
                 sess.process = None
             self._close_process(proc)
 
+    @contextmanager
+    def _capture_playback(self, endpoint: PulseEndpoint, cancel: threading.Event):
+        pulse = self._coordinator.pulse
+        name, source_id = pulse.monitor_source(endpoint.pulse_name)
+        with _capture_frames(pulse, name, source_id, cancel) as frames:
+            yield frames
+
+    def _publish_playback(self, sess: _SpeakerSession) -> None:
+        """Publish what the speaker really plays, stamped the way ``ext_mic`` stamps its frames.
+
+        Echo cancellation needs this rather than the upstream TTS topic: that one runs ahead of
+        the speaker by a buffer that differs from sentence to sentence. Never affects playback.
+        """
+        try:
+            with self._publisher_factory(
+                self._ros, sess.instance_id, self._playback_topic(sess.instance_id)
+            ) as publish:
+                while not sess.cancel.is_set():
+                    endpoint = sess.endpoint
+                    try:
+                        if not sess.error:
+                            with self._playback_capture(endpoint, sess.cancel) as frames:
+                                for frame in frames:
+                                    if sess.endpoint is not endpoint:
+                                        break
+                                    publish(frame)
+                                    sess.playback_chunks += 1
+                                    sess.playback_error = ""
+                    except Exception as exc:
+                        if not sess.playback_error:
+                            log.warning("[ext_speaker:%s] playback capture lost: %s", sess.instance_id, exc)
+                        sess.playback_error = str(exc)
+                    if sess.endpoint is endpoint:
+                        sess.cancel.wait(SPEAKER_REATTACH_POLL_S)
+        except Exception as exc:
+            log.warning("[ext_speaker:%s] playback publisher failed: %s", sess.instance_id, exc)
+            sess.playback_error = str(exc)
+
     def _on_audio_chunk(self, sess: _SpeakerSession, msg: Any) -> None:
         if sess.cancel.is_set() or sess.error:
             return
@@ -1100,6 +1172,8 @@ class ExtSpeakerPlugin:
                 pass
         if sess.thread is not None:
             sess.thread.join(timeout=4.0)
+        if sess.playback_thread is not None:
+            sess.playback_thread.join(timeout=3.0)
         self._destroy_ros_subscription(sess)
         if sess.acquired:
             sess.acquired = False

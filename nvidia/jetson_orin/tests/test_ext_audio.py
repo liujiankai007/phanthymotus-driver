@@ -492,6 +492,75 @@ class ExtAudioCardsTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 _sink_was_removed(stream, 12, buffered)
 
+    def test_speaker_publishes_what_it_plays_and_playback_survives_capture_loss(self):
+        h = _Harness()
+        h.paired = h.connected = True
+        published, captured, sinks = [], [], []
+        fail_next = threading.Event()
+
+        @contextmanager
+        def _fake_pub(ros2, iid, topic):
+            yield lambda frame: published.append((topic, frame))
+
+        @contextmanager
+        def _fake_capture(endpoint, cancel):
+            captured.append(endpoint.pulse_name)
+
+            def frames():
+                while not cancel.is_set():
+                    if fail_next.is_set():
+                        fail_next.clear()
+                        raise RuntimeError("parec 已退出或麦克风已断开")
+                    yield endpoint.pulse_name.encode()
+                    time.sleep(0.005)
+
+            yield frames()
+
+        def _fake_player(endpoint, sess):
+            sinks.append(_FakePipeProcess(endpoint.pulse_name))
+            return sinks[-1]
+
+        callbacks = {}
+
+        def _fake_sub(ros2, iid, topic, cb):
+            callbacks[iid] = cb
+            return SimpleNamespace(close=lambda: None), None
+
+        def wait_for(condition):
+            deadline = time.monotonic() + 3.0
+            while not condition() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(condition())
+
+        spk = ExtSpeakerPlugin(
+            {}, "jetson_orin", None, h.coordinator, subscriber_factory=_fake_sub, player_factory=_fake_player,
+            publisher_factory=_fake_pub, playback_capture=_fake_capture,
+        )
+        self.assertEqual(spk.get_tool()["topic_out"][0]["format"], PCM_FORMAT)
+        res = spk.dispatch("start", {"instance_id": "s-1", "device_index": f"bt:{h.bt_mac}", "input_topic": "/tts"})
+        topic = "/jetson_orin/ext_speaker/s_1/playback"
+        self.assertEqual(res["topic_out"][0]["topic"], topic)
+        a2dp = f"bluez_sink.{h.bt_mac.replace(':', '_')}.a2dp_sink"
+        wait_for(lambda: (topic, a2dp.encode()) in published)
+
+        # Losing the capture is reported, never stops playback, and heals by itself.
+        fail_next.set()
+        wait_for(lambda: spk.dispatch("info", {"instance_id": "s-1"}).get("playback_error"))
+        callbacks["s-1"](SimpleNamespace(format=PCM_FORMAT, data=b"\x10\x00" * 32))
+        wait_for(lambda: len(sinks[0].written) == 64)
+        self.assertEqual(spk.dispatch("info", {"instance_id": "s-1"})["state"], "running")
+        wait_for(lambda: len(captured) == 2 and "playback_error" not in spk.dispatch("info", {"instance_id": "s-1"}))
+
+        # A profile switch moves playback to another sink; the capture follows it.
+        hfp = h.coordinator.acquire_mic(f"bt:{h.bt_mac}", "m1")
+        self.assertIsNotNone(hfp)
+        wait_for(lambda: captured[-1].endswith("headset_head_unit"))
+
+        spk.stop()
+        count = len(published)
+        time.sleep(0.05)
+        self.assertEqual(len(published), count)
+
     def test_multi_speaker_set_volume_requires_instance_id(self):
         h = _Harness()
         h.paired = True
