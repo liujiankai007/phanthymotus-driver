@@ -304,6 +304,9 @@ class SplitSendTests(unittest.TestCase):
                          ["send", "result", "config", "start", "stop", "info"])
         self.assertEqual(tool["inputSchema"]["properties"]["image_path"]["uploadTo"], "mcp")
         self.assertEqual(tool["inputSchema"]["x-completion"]["actions"], ["send"])
+        # Agent Core fires these with {"text": ...}; both must reach the group.
+        self.assertEqual(tool["inputSchema"]["x-hooks"], {
+            "on_card_fault": {"action": "send"}, "on_card_recovered": {"action": "send"}})
         self.assertEqual(tool["inputSchema"]["x-action-params"]["config"]["params"],
                          ["webhook_url", "group_id"])
 

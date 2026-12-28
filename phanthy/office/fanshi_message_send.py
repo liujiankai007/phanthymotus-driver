@@ -213,6 +213,9 @@ class FanshiMessageSendPlugin:
                     "info": {"params": [], "description": "查看配置和运行状态，不返回密钥"},
                 },
                 "x-completion": {"actions": ["send"], "timeout": 45},
+                # 卡片故障和恢复由 Agent Core 判断并给出 text，这里只负责发到群里。
+                "x-hooks": {"on_card_fault": {"action": "send"},
+                            "on_card_recovered": {"action": "send"}},
             },
             "configSchema": {
                 "type": "object",

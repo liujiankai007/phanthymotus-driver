@@ -1557,6 +1557,7 @@ Each hook entry maps a `hook_id` to an action + params that will be called direc
 | `on_kws_wakeup` | Wake word detected | LED solid / chime |
 | `on_thinking` | LLM turn starts | LED breathe animation |
 | `on_error` | LLM call fails after retries | LED red flash |
+| `on_card_fault` / `on_card_recovered` | A running card stays faulty after an automatic restart / works again. Passes `text` | Office `fanshi_message_send` posts it to the group |
 | `on_speaking` | A speaker starts speaking (perception TTS; A3 `tts` card on `speak`) | LED / face talking |
 | `on_idle` | LLM turn ends — every turn, including failed ones (fired alongside `on_error`, arrival order not guaranteed). Speakers also fire it when speech ends; the A3 `tts` card adds `{"after_speech": true}` | LED / face back to idle |
 | `on_interrupt_speak` | User barge-in (speech) | Stop TTS |
